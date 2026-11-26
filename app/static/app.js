@@ -18,6 +18,8 @@ const STR = {
     possible: "Most likely",
     healthyBadge: "No known disease seen",
     unsureBadge: "Not sure",
+    notLeafBadge: "Not a leaf",
+    notLeaf: "This doesn't look like a leaf. Please upload a clear, close-up photo of one leaf of tomato, potato, pepper, corn, rice or eggplant.",
     confidence: "Model confidence",
     confNote: "This is the model's own estimate and can be wrong, especially on field photos.",
     others: "Other possibilities",
@@ -80,6 +82,8 @@ const STR = {
     possible: "সবচেয়ে সম্ভাব্য",
     healthyBadge: "জানা কোনো রোগ দেখা যায়নি",
     unsureBadge: "নিশ্চিত নয়",
+    notLeafBadge: "পাতা নয়",
+    notLeaf: "এটি দেখতে পাতার মতো নয়। টমেটো, আলু, ক্যাপসিকাম, ভুট্টা, ধান বা বেগুনের একটি পাতার কাছ থেকে তোলা পরিষ্কার ছবি দিন।",
     confidence: "মডেলের আত্মবিশ্বাস",
     confNote: "এটি মডেলের নিজের অনুমান এবং ভুল হতে পারে, বিশেষ করে মাঠে তোলা ছবিতে।",
     others: "অন্যান্য সম্ভাবনা",
@@ -309,6 +313,7 @@ function fetchDisease(id) {
 async function refreshAdvice() {
   // Language switched while a result is on screen: refetch names and advice, do not re-predict.
   const r = state.result;
+  if (isNotLeaf(r)) { renderResult(); return; }
   try {
     const names = await loadClassNames();
     const byId = Object.fromEntries(names.map((c) => [c.class_id, c.name]));
@@ -322,6 +327,12 @@ async function refreshAdvice() {
     $("error").hidden = false;
   }
   renderResult();
+}
+
+function isNotLeaf(r) {
+  // The server flags it with not_leaf. As a second signal: "unsure" although the model's
+  // confidence is above its own threshold can only come from the leaf check.
+  return r.not_leaf === true || (r.status === "unsure" && r.confidence >= r.threshold);
 }
 
 function pct(p) {
@@ -376,6 +387,14 @@ function renderResult() {
   const box = $("result");
   box.textContent = "";
   box.hidden = false;
+  if (isNotLeaf(r)) {
+    // not a leaf: show only this message, no guess, no probabilities, no feedback question
+    const card = el("div", "card");
+    card.append(el("span", "badge warn", t("notLeafBadge")));
+    card.append(el("p", "", t("notLeaf")));
+    box.append(card);
+    return;
+  }
   const info = r.info || {};
   const head = el("div", "card");
 

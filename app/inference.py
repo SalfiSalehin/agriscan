@@ -11,6 +11,13 @@ probability among all classes of the answer given, also when the user picked the
   lower than or equal to the overall top probability, so wrong answers on unfamiliar images are
   not more likely than without the pick, and a wrong crop pick ends up as "unsure".
 - no crop given: the answer is the overall top class.
+
+The leaf check. The model must pick one of its classes for any image, and it can be very sure
+about a picture that is not a leaf at all (a document, a face, a screenshot). So before an
+answer is accepted, `plant_fraction` measures how much of the centre crop is clearly green
+(yellow-green to green). Below MIN_PLANT_FRACTION the answer becomes
+"unsure" and the result is flagged `not_leaf`. This is a coarse colour test, not a leaf detector:
+it rejects documents, faces, screens and plain objects, but not a green object that is not a leaf.
 """
 
 import hashlib
@@ -23,6 +30,7 @@ from PIL import Image
 
 SUPPORTED_META_FORMAT = 1
 EVAL_RESIZE_RATIO = 256 / 224
+MIN_PLANT_FRACTION = 0.08  # share of the centre crop that must be clearly green
 
 
 # ------------------------------------------------------------------------------ preprocessing
@@ -52,6 +60,20 @@ def preprocess(image: Image.Image, size: int, mean, std) -> np.ndarray:
     pixels = pixels / np.float32(255.0)
     pixels = (pixels - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)
     return np.ascontiguousarray(pixels.transpose(2, 0, 1)[None], dtype=np.float32)
+
+
+def plant_fraction(image: Image.Image, size: int = 224) -> float:
+    """Share (0-1) of the model's centre crop that is clearly green.
+
+    Uses PIL's HSV (all channels 0-255): hue 28-100 is about 40-140 degrees (yellow-green to
+    green), saturation at least 50 and value at least 40. Skin, wood, sepia, red, grey, black and
+    white are left out, so they do not count as leaf. A healthy or spotted leaf almost always
+    has a green part; a leaf that is entirely brown would not pass.
+    """
+    resized = resize_shorter_side(image.convert("RGB"), round(size * EVAL_RESIZE_RATIO))
+    hsv = np.asarray(center_crop(resized, size).convert("HSV"))
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    return float(((hue >= 28) & (hue <= 100) & (sat >= 50) & (val >= 40)).mean())
 
 
 # ------------------------------------------------------------------------------ decision rule
@@ -166,6 +188,12 @@ class Classifier:
         logits = self.session.run(None, {self.input_name: batch})[0][0]
         finished = time.perf_counter()
         result = decide(logits, self.class_ids, self.temperature, self.threshold, crop, top_k)
+        fraction = plant_fraction(image, self.size)
+        result["plant_fraction"] = round(fraction, 3)
+        result["not_leaf"] = fraction < MIN_PLANT_FRACTION
+        if result["not_leaf"]:
+            result["status"] = "unsure"
+            result["diagnosis"] = None
         result["timing_ms"] = {
             "preprocess": round((prepared - began) * 1000, 1),
             "inference": round((finished - prepared) * 1000, 1),
