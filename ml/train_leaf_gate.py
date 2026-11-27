@@ -8,7 +8,7 @@ leaf". The gate answers that one question before the disease answer is accepted.
 
 Leaf photos (label 1, any plant):
     data/splits/{train,val,test}.csv    your crop photos, with the split they already have
-    data/field/**                       real-world photos of the crops (rice, eggplant, PlantDoc ...)
+    data/field/**                       real-world photos of the crops (rice, eggplant ...)
     data/nonleaf/other_crop/**          leaves of other plants
 Not a leaf (label 0):
     data/notleaf_general/**             COCO photos and your own screenshots, selfies, rooms ...
@@ -236,7 +236,7 @@ def export_onnx(gate, path: Path, sample):
 def rates(p, items, threshold):
     """Per source: share of leaves accepted, or of non-leaf photos rejected."""
     table = defaultdict(list)
-    for prob, item in zip(p, items):
+    for prob, item in zip(p, items, strict=True):
         accepted = prob >= threshold
         table[(item["label"], item["source"])].append(accepted if item["label"] else not accepted)
     return {
@@ -276,9 +276,10 @@ def main():
     began = time.time()
     x, ok = extract(items, features, pool.to(device), device, args.workers)
     print(
-        f"features for {len(items)} photos in {time.time() - began:.0f}s; {int((~ok).sum())} unreadable dropped"
+        f"features for {len(items)} photos in {time.time() - began:.0f}s; "
+        f"{int((~ok).sum())} unreadable dropped"
     )
-    items = [i for i, good in zip(items, ok) if good]
+    items = [i for i, good in zip(items, ok, strict=True) if good]
     x = x[ok]
     y = np.array([i["label"] for i in items])
     split = np.array([i["split"] for i in items])
@@ -303,7 +304,7 @@ def main():
         print(f"  {t:.2f}  {recall:6.1%}  {reject:6.1%}{mark}")
 
     test = split == "test"
-    test_items = [i for i, flag in zip(items, test) if flag]
+    test_items = [i for i, flag in zip(items, test, strict=True) if flag]
     result = rates(p[test], test_items, threshold)
     print(f"\nTEST (never used to choose anything), threshold {threshold:.2f}:")
     for name in sorted(result):
@@ -333,7 +334,9 @@ def main():
         "input": {"name": "input", "size": SIZE, "mean": MEAN, "std": STD},
         "output": {"name": "leaf_probability"},
         "threshold": threshold,
-        "threshold_rule": f"highest threshold keeping {args.recall_target:.0%} of validation leaves",
+        "threshold_rule": (
+            f"highest threshold keeping {args.recall_target:.0%} of validation leaves"
+        ),
         "backbone": "MobileNetV3-Small, ImageNet weights, frozen, plus a logistic regression",
         "seed": args.seed,
         "test_results": {k: {"share": v[0], "photos": v[1]} for k, v in result.items()},
