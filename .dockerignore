@@ -7,3 +7,6 @@
 **/__pycache__
 **/*.pyc
 
+
+!models/agriscan_leafgate.onnx
+!models/agriscan_leafgate.json

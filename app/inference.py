@@ -12,7 +12,13 @@ probability among all classes of the answer given, also when the user picked the
   not more likely than without the pick, and a wrong crop pick ends up as "unsure".
 - no crop given: the answer is the overall top class.
 
-The leaf check. The model must pick one of its classes for any image, and it can be very sure
+The leaf gate. If agriscan_leafgate.onnx/.json sit next to the disease model, a small second model
+(`LeafGate`) says how likely the photo is a plant leaf at all; below its threshold the answer
+becomes "unsure" and the result is flagged `not_leaf`. It reads the same preprocessed image.
+Without those files nothing is rejected, unless colour_checks=True asks for the simple colour
+checks below as a stand-in.
+
+The colour checks. The model must pick one of its classes for any image, and it can be very sure
 about a picture that is not a leaf at all (a document, a face, a screenshot). So before an
 answer is accepted, `plant_fraction` measures how much of the centre crop is clearly green
 (yellow-green to green). Below MIN_PLANT_FRACTION the answer becomes
@@ -31,6 +37,7 @@ from PIL import Image
 SUPPORTED_META_FORMAT = 1
 EVAL_RESIZE_RATIO = 256 / 224
 MIN_PLANT_FRACTION = 0.08  # share of the centre crop that must be clearly green
+MIN_DETAIL = 8.0  # smallest spread of brightness (0-255) in the centre crop: a flat picture has ~0
 
 
 # ------------------------------------------------------------------------------ preprocessing
@@ -60,6 +67,17 @@ def preprocess(image: Image.Image, size: int, mean, std) -> np.ndarray:
     pixels = pixels / np.float32(255.0)
     pixels = (pixels - np.asarray(mean, dtype=np.float32)) / np.asarray(std, dtype=np.float32)
     return np.ascontiguousarray(pixels.transpose(2, 0, 1)[None], dtype=np.float32)
+
+
+def detail(image: Image.Image, size: int = 224) -> float:
+    """Spread (standard deviation) of brightness in the model's centre crop.
+
+    A plain colour fill, a gradient or a blank wall has almost none; a leaf photo always has
+    some (veins, edges, spots, the leaf against its background).
+    """
+    resized = resize_shorter_side(image.convert("RGB"), round(size * EVAL_RESIZE_RATIO))
+    grey = np.asarray(center_crop(resized, size).convert("L"), dtype=np.float32)
+    return float(grey.std())
 
 
 def plant_fraction(image: Image.Image, size: int = 224) -> float:
@@ -130,13 +148,62 @@ def decide(logits, class_ids, temperature, threshold, crop=None, top_k: int = 3)
     }
 
 
-# ------------------------------------------------------------------------------ the classifier
-class Classifier:
-    """An ONNX Runtime session plus the metadata that says how to use it."""
+# ------------------------------------------------------------------------------ the leaf gate
+class LeafGate:
+    """A second ONNX model: probability (0-1) that the photo is a leaf of any plant."""
 
     def __init__(self, session, meta: dict):
         self.session = session
         self.meta = meta
+        self.threshold = float(meta["threshold"])
+        self.input_name = meta["input"]["name"]
+        self.mean, self.std = meta["input"]["mean"], meta["input"]["std"]
+        self.size = int(meta["input"]["size"])
+
+    @classmethod
+    def from_files(cls, meta_path, threads: int = 1, verify_hash: bool = True) -> "LeafGate":
+        meta_path = Path(meta_path)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("format_version") != SUPPORTED_META_FORMAT:
+            raise ValueError(
+                f"unsupported leaf gate metadata format: {meta.get('format_version')!r}"
+            )
+        model_path = meta_path.parent / meta["model_file"]
+        if not model_path.is_file():
+            raise FileNotFoundError(f"Leaf gate model not found next to its metadata: {model_path}")
+        if verify_hash:
+            actual = hashlib.sha256(model_path.read_bytes()).hexdigest()
+            if actual != meta["sha256"]:
+                raise ValueError(f"{model_path.name} does not match the hash in {meta_path.name}.")
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
+        return cls(session, meta)
+
+    def probability(self, batch: np.ndarray) -> float:
+        return float(np.asarray(self.session.run(None, {self.input_name: batch})[0]).reshape(-1)[0])
+
+
+# ------------------------------------------------------------------------------ the classifier
+class Classifier:
+    """An ONNX Runtime session plus the metadata that says how to use it."""
+
+    def __init__(
+        self, session, meta: dict, gate: "LeafGate | None" = None, colour_checks: bool = False
+    ):
+        self.session = session
+        self.meta = meta
+        self.gate = gate
+        self.colour_checks = colour_checks
+        if gate is not None and (
+            list(gate.mean) != list(meta["input"]["mean"])
+            or list(gate.std) != list(meta["input"]["std"])
+            or gate.size != int(meta["input"]["size"])
+        ):
+            raise ValueError("the leaf gate expects a different input than the disease model")
         self.class_ids = list(meta["output"]["class_ids"])
         self.size = int(meta["input"]["size"])
         self.mean, self.std = meta["input"]["mean"], meta["input"]["std"]
@@ -150,7 +217,9 @@ class Classifier:
         self.sha256 = meta.get("sha256", "")
 
     @classmethod
-    def from_files(cls, meta_path, threads: int = 2, verify_hash: bool = True) -> "Classifier":
+    def from_files(
+        cls, meta_path, threads: int = 2, verify_hash: bool = True, colour_checks: bool = False
+    ) -> "Classifier":
         meta_path = Path(meta_path)
         if not meta_path.is_file():
             raise FileNotFoundError(
@@ -175,11 +244,15 @@ class Classifier:
         options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
+        gate_meta = meta_path.parent / "agriscan_leafgate.json"
+        gate = (
+            LeafGate.from_files(gate_meta, verify_hash=verify_hash) if gate_meta.is_file() else None
+        )
         if session.get_inputs()[0].name != meta["input"]["name"]:
             raise ValueError("the model's input name differs from its metadata")
         if session.get_outputs()[0].shape[-1] != len(meta["output"]["class_ids"]):
             raise ValueError("the model's output size differs from the class list in its metadata")
-        return cls(session, meta)
+        return cls(session, meta, gate, colour_checks)
 
     def predict(self, image: Image.Image, crop: str | None = None, top_k: int = 3) -> dict:
         began = time.perf_counter()
@@ -188,9 +261,18 @@ class Classifier:
         logits = self.session.run(None, {self.input_name: batch})[0][0]
         finished = time.perf_counter()
         result = decide(logits, self.class_ids, self.temperature, self.threshold, crop, top_k)
-        fraction = plant_fraction(image, self.size)
-        result["plant_fraction"] = round(fraction, 3)
-        result["not_leaf"] = fraction < MIN_PLANT_FRACTION
+        if self.gate is not None:
+            leaf_probability = self.gate.probability(batch)
+            result["leaf_probability"] = round(leaf_probability, 3)
+            result["not_leaf"] = leaf_probability < self.gate.threshold
+        elif self.colour_checks:  # no gate: the simple colour checks, only when asked for
+            fraction = plant_fraction(image, self.size)
+            spread = detail(image, self.size)
+            result["plant_fraction"] = round(fraction, 3)
+            result["detail"] = round(spread, 1)
+            result["not_leaf"] = fraction < MIN_PLANT_FRACTION or spread < MIN_DETAIL
+        else:
+            result["not_leaf"] = False
         if result["not_leaf"]:
             result["status"] = "unsure"
             result["diagnosis"] = None
@@ -211,4 +293,5 @@ class Classifier:
             "temperature": self.temperature,
             "threshold": self.threshold,
             "calibrated": self.calibrated,
+            "leaf_gate": self.gate is not None,
         }

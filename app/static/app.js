@@ -139,7 +139,8 @@ const TIMEOUT_MS = 30000;
 const state = {
   lang: "en", crop: "auto", file: null, result: null, classNames: {}, rated: false, peek: null,
 };
-const PEEK_MIN = 0.5; // "read about the top guess" is offered only when the model is at least this sure
+const PEEK_MIN = 0.5; // "read about the top guess" needs this much when the leaf gate saw a leaf
+const PEEK_MIN_NO_GATE = 0.75; // ... and this much when there is no leaf gate to vouch for the photo
 const $ = (id) => document.getElementById(id);
 const t = (key) => STR[state.lang][key];
 
@@ -330,9 +331,14 @@ async function refreshAdvice() {
 }
 
 function isNotLeaf(r) {
-  // The server flags it with not_leaf. As a second signal: "unsure" although the model's
-  // confidence is above its own threshold can only come from the leaf check.
-  return r.not_leaf === true || (r.status === "unsure" && r.confidence >= r.threshold);
+  // The server's leaf gate says the photo is not a plant leaf: show only a message.
+  return r.not_leaf === true;
+}
+
+function leafSeen(r) {
+  // The leaf gate ran and said this is a leaf (so percentages are meaningful even if the model
+  // is not sure which disease it is).
+  return r.not_leaf === false && r.leaf_probability !== undefined;
 }
 
 function pct(p) {
@@ -425,7 +431,7 @@ function renderResult() {
       head.append(row);
     }
     const top = r.predictions[0];
-    if (top && top.probability >= PEEK_MIN && !state.peek) {
+    if (top && top.probability >= (leafSeen(r) ? PEEK_MIN : PEEK_MIN_NO_GATE) && !state.peek) {
       const peek = el("button", "secondary", t("peek").replaceAll("{name}", top.name || top.class_id));
       peek.type = "button";
       peek.addEventListener("click", async () => {
@@ -470,7 +476,9 @@ function renderResult() {
     box.append(card);
   }
 
-  if (r.predictions && r.predictions.length) {
+  // percentages are shown for a real answer, or when the leaf gate saw a leaf but the model is
+  // not sure; never for a photo that is not a leaf
+  if ((r.status === "ok" || leafSeen(r)) && r.predictions && r.predictions.length) {
     const card = el("div", "card");
     card.append(el("strong", "", t("ranked")));
     const top = r.predictions[0];

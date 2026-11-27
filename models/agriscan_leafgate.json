@@ -1,0 +1,48 @@
+{
+  "format_version": 1,
+  "model_file": "agriscan_leafgate.onnx",
+  "sha256": "82304940d7867d8b953d543aed3d3f2a2ea9c41364b45eb18ebcfaf3ccbe9007",
+  "input": {
+    "name": "input",
+    "size": 224,
+    "mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "std": [
+      0.229,
+      0.224,
+      0.225
+    ]
+  },
+  "output": {
+    "name": "leaf_probability"
+  },
+  "threshold": 0.9,
+  "threshold_rule": "highest threshold keeping 98% of validation leaves",
+  "backbone": "MobileNetV3-Small, ImageNet weights, frozen, plus a logistic regression",
+  "seed": 42,
+  "test_results": {
+    "leaf:plantvillage": {
+      "share": 0.9977272727272727,
+      "photos": 440
+    },
+    "leaf:field": {
+      "share": 0.9844632768361582,
+      "photos": 708
+    },
+    "leaf:other_leaf": {
+      "share": 0.9239130434782609,
+      "photos": 184
+    },
+    "not_leaf:val2017": {
+      "share": 1.0,
+      "photos": 372
+    },
+    "not_leaf:mine": {
+      "share": 1.0,
+      "photos": 9
+    }
+  }
+}

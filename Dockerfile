@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY --chown=user app ./app
-COPY --chown=user models/agriscan_resnet18.onnx models/agriscan_resnet18.meta.json ./models/
+COPY --chown=user models/agriscan_resnet18.onnx models/agriscan_resnet18.meta.json models/agriscan_leafgate.onnx models/agriscan_leafgate.json ./models/
 
 USER user
 
